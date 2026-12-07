@@ -28,6 +28,8 @@ describe("cli", () => {
     assert.equal(cli(["--port", "99999"]).status, 2);
     assert.equal(cli(["--port", ""]).status, 2);
     assert.equal(cli(["--chunk-delay", ""]).status, 2);
+    assert.equal(cli(["--script", ""]).status, 2);
+    assert.equal(cli(["--host", ""]).status, 2);
     const badEnvPort = cli([], { PORT: "abc" });
     assert.equal(badEnvPort.status, 2);
     assert.match(badEnvPort.stderr, /not "abc"/);

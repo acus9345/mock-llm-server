@@ -320,6 +320,17 @@ describe("waitForRequests", () => {
     await temp.close();
     await assert.rejects(pending, /server closed while waiting for requests/);
   });
+
+  it("rejects empty timeoutMs and cleans up aborted HTTP waiters", async () => {
+    const bad = await fetch(`${mock.url}/__mock/wait?count=1&timeoutMs=`);
+    assert.equal(bad.status, 400);
+
+    const ac = new AbortController();
+    const aborted = fetch(`${mock.url}/__mock/wait?count=99&timeoutMs=30000`, { signal: ac.signal });
+    await new Promise((r) => setTimeout(r, 20));
+    ac.abort();
+    await assert.rejects(aborted, (e: unknown) => e instanceof Error && e.name === "AbortError");
+  });
 });
 
 describe("validation", () => {
@@ -331,6 +342,79 @@ describe("validation", () => {
     });
     assert.equal(badRule.status, 400);
     assert.match(((await badRule.json()) as { error: string }).error, /Unknown rule field: time/);
+  });
+
+  it("validates nested JSON reply/rule types and applies rule batches atomically", async () => {
+    const badPayloads = [
+      { toolCalls: { name: "get_weather" } },
+      { toolCalls: [{ name: 123 }] },
+      { text: 42 },
+      { stopReason: "end_turn" },
+      { chunkSize: 0.5 },
+      { streamError: "boom" },
+      { error: { status: 99 } },
+      { usage: { inputTokens: -1 } },
+    ];
+    for (const payload of badPayloads) {
+      const res = await fetch(`${mock.url}/__mock/replies`, { method: "POST", body: JSON.stringify(payload) });
+      assert.equal(res.status, 400, `expected 400 for ${JSON.stringify(payload)}`);
+    }
+    const badMatch = await fetch(`${mock.url}/__mock/rules`, {
+      method: "POST",
+      body: JSON.stringify({ match: { regex: "^hi", flags: 123 }, reply: "ok" }),
+    });
+    assert.equal(badMatch.status, 400);
+
+    const partialBatch = await fetch(`${mock.url}/__mock/rules`, {
+      method: "POST",
+      body: JSON.stringify([
+        { match: "never-added", reply: "should not stick" },
+        { match: "broken", reply: { text: 123 } },
+      ]),
+    });
+    assert.equal(partialBatch.status, 400);
+    // Confirm the first rule in the failed batch was not partially committed.
+    const unscripted = await fetch(`${mock.openaiBaseURL}/chat/completions`, {
+      method: "POST",
+      body: JSON.stringify({ model: "m", messages: [{ role: "user", content: "never-added" }] }),
+    });
+    assert.equal(unscripted.status, 400);
+    assert.match(((await unscripted.json()) as { error: { message: string } }).error.message, /no reply scripted/);
+  });
+
+  it("falls back to word chunking for non-integer chunkSize and stops aborted slow streams", async () => {
+    mock.reply({ text: "hello world", chunkSize: 0.5 });
+    const stream = await openai.chat.completions.create({ model: "m", messages: user("hi"), stream: true });
+    const parts: string[] = [];
+    for await (const chunk of stream) if (chunk.choices[0]?.delta.content) parts.push(chunk.choices[0].delta.content);
+    assert.deepEqual(parts, ["hello ", "world"]);
+
+    const temp = await startMockLLM();
+    temp.reply({ text: "a b c d e f g h i j", chunkDelayMs: 200 });
+    const ac = new AbortController();
+    const res = await fetch(`${temp.openaiBaseURL}/chat/completions`, {
+      method: "POST",
+      body: JSON.stringify({ model: "m", messages: [{ role: "user", content: "hi" }], stream: true }),
+      signal: ac.signal,
+    });
+    const reader = res.body!.getReader();
+    await reader.read();
+    ac.abort();
+    await reader.cancel().catch(() => {});
+    const started = Date.now();
+    await temp.close();
+    assert.ok(Date.now() - started < 500);
+  });
+
+  it("handles malformed Gemini percent-encoding and root 404 paths cleanly", async () => {
+    const badEnc = await fetch(`${mock.geminiBaseURL}/v1beta/models/bad%ZZ:generateContent`, { method: "POST", body: "{}" });
+    assert.equal(badEnc.status, 404);
+    const badEncBody = (await badEnc.json()) as { error: { status: string } };
+    assert.equal(badEncBody.error.status, "NOT_FOUND");
+
+    const root = await fetch(`${mock.url}/`);
+    assert.equal(root.status, 404);
+    assert.match(((await root.json()) as { error: { message: string } }).error.message, /does not handle GET \/\./);
   });
 
   it("handles missing embedding input and invalid dimensions safely", async () => {

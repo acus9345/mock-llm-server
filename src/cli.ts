@@ -114,9 +114,12 @@ async function main(argv: string[]): Promise<number> {
   const chunkDelay = rawDelay === undefined ? 0 : rawDelay.trim() === "" ? NaN : Number(rawDelay);
   if (!Number.isFinite(chunkDelay) || chunkDelay < 0) throw new UsageError(`--chunk-delay must be a number of milliseconds.`);
 
-  const script = values.script ? loadScript(values.script) : { rules: [] };
+  const script = values.script !== undefined ? loadScript(values.script) : { rules: [] };
   const options: MockOptions = { port, chunkDelayMs: chunkDelay };
-  if (values.host) options.host = values.host;
+  if (values.host !== undefined) {
+    if (values.host.trim() === "") throw new UsageError(`--host must not be empty.`);
+    options.host = values.host;
+  }
   if (script.replies) options.replies = script.replies;
   if (values.echo) options.fallback = "echo";
   else if (script.fallback !== undefined) options.fallback = script.fallback;

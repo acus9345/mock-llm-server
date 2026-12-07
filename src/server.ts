@@ -121,7 +121,7 @@ export async function startMockLLM(options: MockOptions = {}): Promise<MockLLM> 
 
   async function handle(req: IncomingMessage, res: ServerResponse): Promise<void> {
     const url = new URL(req.url ?? "/", "http://localhost");
-    const path = url.pathname.replace(/\/+$/, "");
+    const path = url.pathname.replace(/\/+$/, "") || "/";
     const route = path.replace(/^\/v1(?=\/)/, "");
     const geminiRoute = gemini.parseRoute(path);
     const headerProvider: Provider =
@@ -176,6 +176,7 @@ export async function startMockLLM(options: MockOptions = {}): Promise<MockLLM> 
       ...parsed,
     });
     await sleep(options.latencyMs ?? 0);
+    if (res.destroyed || res.writableEnded) return;
 
     if (api === "embeddings") return embeddings(res, body);
     if (api === "count_tokens") {
@@ -218,6 +219,7 @@ export async function startMockLLM(options: MockOptions = {}): Promise<MockLLM> 
       ...(generate ? gemini.parseGenerate(body) : { system: "", messages: [], lastUserMessage: "", tools: [] }),
     });
     await sleep(options.latencyMs ?? 0);
+    if (res.destroyed || res.writableEnded) return;
     if (api === "count_tokens") return sendJson(res, 200, gemini.countTokens(body));
     if (api === "embeddings") return sendJson(res, 200, gemini.embed(route.method, body));
     const reply = await prepareReply(recorded, res);
@@ -244,12 +246,14 @@ export async function startMockLLM(options: MockOptions = {}): Promise<MockLLM> 
   ): Promise<{ reply: ResolvedReply; failure: StreamFailure | undefined } | undefined> {
     const provider = recorded.provider;
     const reply = await resolve(recorded);
+    if (res.destroyed || res.writableEnded) return undefined;
     if (typeof reply === "string") {
       const err = { status: 400, retryAfterMs: 0, message: reply, type: provider === "gemini" ? "FAILED_PRECONDITION" : "mock_no_reply" };
       sendJson(res, 400, errorBody(provider, err), { "x-should-retry": "false" });
       return undefined;
     }
     await sleep(reply.delayMs);
+    if (res.destroyed || res.writableEnded) return undefined;
     if (reply.error) {
       const headers = {
         "retry-after-ms": String(reply.error.retryAfterMs),
@@ -288,8 +292,9 @@ export async function startMockLLM(options: MockOptions = {}): Promise<MockLLM> 
     }
   }
 
-  function waitForRequests(count: number, timeoutMs: number): Promise<RecordedRequest[]> {
+  function waitForRequests(count: number, timeoutMs: number, signal?: AbortSignal): Promise<RecordedRequest[]> {
     if (requests.length >= count) return Promise.resolve([...requests]);
+    if (signal?.aborted) return Promise.reject(new Error("mock-llm-server: waiter aborted."));
     return new Promise((done, fail) => {
       const entry = {
         check: () => {
@@ -302,14 +307,17 @@ export async function startMockLLM(options: MockOptions = {}): Promise<MockLLM> 
           fail(err);
         },
       };
+      const onAbort = () => entry.abort(new Error("mock-llm-server: waiter aborted."));
       const timer = setTimeout(() => {
         cleanup();
         fail(new Error(`mock-llm-server: waited ${timeoutMs} ms for ${count} request(s), got ${requests.length}.`));
       }, timeoutMs);
       const cleanup = () => {
         clearTimeout(timer);
+        signal?.removeEventListener("abort", onAbort);
         waiters.delete(entry);
       };
+      signal?.addEventListener("abort", onAbort, { once: true });
       waiters.add(entry);
     });
   }
@@ -317,16 +325,25 @@ export async function startMockLLM(options: MockOptions = {}): Promise<MockLLM> 
   async function admin(path: string, url: URL, req: IncomingMessage, res: ServerResponse): Promise<void> {
     if (req.method === "GET" && path === "/__mock/requests") return sendJson(res, 200, requests);
     if (req.method === "GET" && path === "/__mock/wait") {
-      const count = Number(url.searchParams.get("count") ?? requests.length + 1);
-      const timeoutMs = Number(url.searchParams.get("timeoutMs") ?? 5000);
+      const rawCount = url.searchParams.get("count");
+      const rawTimeout = url.searchParams.get("timeoutMs");
+      const count = rawCount === null ? requests.length + 1 : rawCount.trim() === "" ? NaN : Number(rawCount);
+      const timeoutMs = rawTimeout === null ? 5000 : rawTimeout.trim() === "" ? NaN : Number(rawTimeout);
       if (!Number.isInteger(count) || count < 1 || !Number.isFinite(timeoutMs) || timeoutMs < 0) {
         return sendJson(res, 400, { error: "count must be a positive integer and timeoutMs a number of milliseconds." });
       }
+      const ac = new AbortController();
+      const onClose = () => {
+        if (!res.writableFinished) ac.abort();
+      };
+      res.once("close", onClose);
       try {
-        return sendJson(res, 200, await waitForRequests(count, timeoutMs));
+        return sendJson(res, 200, await waitForRequests(count, timeoutMs, ac.signal));
       } catch (error) {
         if (!res.destroyed && !res.writableEnded) return sendJson(res, 408, { error: (error as Error).message, requests });
         return;
+      } finally {
+        res.off("close", onClose);
       }
     }
     if (req.method === "POST" && path === "/__mock/reset") {
@@ -346,8 +363,8 @@ export async function startMockLLM(options: MockOptions = {}): Promise<MockLLM> 
           queue.push(...list.map((r) => checkJsonReply(r)));
           return sendJson(res, 200, { pending: queue.length });
         }
-        for (const value of Array.isArray(body) ? body : [body]) {
-          const rule = parseJsonRule(value);
+        const parsed = (Array.isArray(body) ? body : [body]).map(parseJsonRule);
+        for (const rule of parsed) {
           mock.on(rule.match, rule.reply, rule.times === undefined ? {} : { times: rule.times });
         }
         return sendJson(res, 200, { rules: rules.length });
@@ -365,8 +382,11 @@ export async function startMockLLM(options: MockOptions = {}): Promise<MockLLM> 
   const server: Server = createServer((req, res) => {
     if (!options.keepAlive) res.shouldKeepAlive = false;
     handle(req, res).catch((error: unknown) => {
-      if (!res.headersSent) sendJson(res, 500, { error: { message: `mock-llm-server: ${(error as Error).message}` } });
-      else res.destroy();
+      if (!res.headersSent && !res.destroyed && !res.writableEnded) {
+        sendJson(res, 500, { error: { message: `mock-llm-server: ${(error as Error).message}` } });
+      } else if (!res.destroyed) {
+        res.destroy();
+      }
     });
   });
   await new Promise<void>((done, fail) => {
@@ -565,10 +585,51 @@ function readBody(req: IncomingMessage): Promise<string> {
   });
 }
 
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return Boolean(value && typeof value === "object" && !Array.isArray(value));
+}
+
+function checkUnknownKeys(obj: Record<string, unknown>, known: readonly string[], label: string): void {
+  const unknown = Object.keys(obj).filter((k) => !known.includes(k));
+  if (unknown.length > 0) {
+    throw new Error(`Unknown ${label} field${unknown.length > 1 ? "s" : ""}: ${unknown.join(", ")}. Known: ${known.join(", ")}.`);
+  }
+}
+
+function checkOptionalString(obj: Record<string, unknown>, key: string, label: string): void {
+  if (obj[key] !== undefined && typeof obj[key] !== "string") {
+    throw new Error(`${label} "${key}" must be a string.`);
+  }
+}
+
+function checkOptionalNumber(
+  obj: Record<string, unknown>,
+  key: string,
+  label: string,
+  opts: { integer?: boolean; min?: number; max?: number } = {},
+): void {
+  const value = obj[key];
+  if (value === undefined) return;
+  const min = opts.min ?? 0;
+  const ok =
+    typeof value === "number" &&
+    Number.isFinite(value) &&
+    value >= min &&
+    (opts.max === undefined || value <= opts.max) &&
+    (!opts.integer || Number.isInteger(value));
+  if (!ok) {
+    const kind = opts.integer ? "an integer" : "a finite number";
+    const range = opts.max === undefined ? `>= ${min}` : `between ${min} and ${opts.max}`;
+    throw new Error(`${label} "${key}" must be ${kind} ${range}.`);
+  }
+}
+
+const STOP_REASONS = new Set(["stop", "length", "tool_calls", "content_filter"]);
+
 /** Validate a reply that arrived as JSON (CLI script or admin route). */
 export function checkJsonReply(value: unknown): Reply {
   if (typeof value === "string") return value;
-  if (value && typeof value === "object" && !Array.isArray(value)) {
+  if (isPlainObject(value)) {
     const known = [
       "text",
       "reasoning",
@@ -583,8 +644,51 @@ export function checkJsonReply(value: unknown): Reply {
       "chunkDelayMs",
       "streamError",
     ];
-    const unknown = Object.keys(value).filter((k) => !known.includes(k));
-    if (unknown.length > 0) throw new Error(`Unknown reply field${unknown.length > 1 ? "s" : ""}: ${unknown.join(", ")}. Known: ${known.join(", ")}.`);
+    checkUnknownKeys(value, known, "reply");
+    for (const key of ["text", "reasoning", "model"]) checkOptionalString(value, key, "Reply");
+    if (value.stopReason !== undefined && (typeof value.stopReason !== "string" || !STOP_REASONS.has(value.stopReason))) {
+      throw new Error(`Reply "stopReason" must be one of: ${[...STOP_REASONS].join(", ")}.`);
+    }
+    checkOptionalNumber(value, "delayMs", "Reply");
+    checkOptionalNumber(value, "chunkDelayMs", "Reply");
+    checkOptionalNumber(value, "chunkSize", "Reply", { integer: true, min: 1 });
+    if (value.toolCalls !== undefined) {
+      if (!Array.isArray(value.toolCalls)) throw new Error(`Reply "toolCalls" must be an array.`);
+      for (const call of value.toolCalls) {
+        if (!isPlainObject(call)) throw new Error(`Each tool call must be an object like {"name": "..."}.`);
+        checkUnknownKeys(call, ["name", "arguments", "id"], "tool call");
+        if (typeof call.name !== "string") throw new Error(`Tool call "name" must be a string.`);
+        checkOptionalString(call, "id", "Tool call");
+        if (call.arguments !== undefined && typeof call.arguments !== "string" && !isPlainObject(call.arguments)) {
+          throw new Error(`Tool call "arguments" must be an object or JSON string.`);
+        }
+      }
+    }
+    if (value.error !== undefined) {
+      if (!isPlainObject(value.error)) throw new Error(`Reply "error" must be an object.`);
+      checkUnknownKeys(value.error, ["status", "message", "type", "retryAfterMs"], "error");
+      checkOptionalNumber(value.error, "status", "Error", { integer: true, min: 100, max: 599 });
+      checkOptionalString(value.error, "message", "Error");
+      checkOptionalString(value.error, "type", "Error");
+      checkOptionalNumber(value.error, "retryAfterMs", "Error");
+    }
+    if (value.streamError !== undefined) {
+      if (!isPlainObject(value.streamError)) throw new Error(`Reply "streamError" must be an object.`);
+      checkUnknownKeys(value.streamError, ["afterChunks", "message", "type", "status", "disconnect"], "streamError");
+      checkOptionalNumber(value.streamError, "afterChunks", "streamError", { integer: true });
+      checkOptionalString(value.streamError, "message", "streamError");
+      checkOptionalString(value.streamError, "type", "streamError");
+      checkOptionalNumber(value.streamError, "status", "streamError", { integer: true, min: 100, max: 599 });
+      if (value.streamError.disconnect !== undefined && typeof value.streamError.disconnect !== "boolean") {
+        throw new Error(`streamError "disconnect" must be a boolean.`);
+      }
+    }
+    if (value.usage !== undefined) {
+      if (!isPlainObject(value.usage)) throw new Error(`Reply "usage" must be an object.`);
+      const usageKeys = ["inputTokens", "outputTokens", "cachedInputTokens", "cacheWriteTokens", "reasoningTokens"];
+      checkUnknownKeys(value.usage, usageKeys, "usage");
+      for (const key of usageKeys) checkOptionalNumber(value.usage, key, "Usage");
+    }
     return value as ReplyObject;
   }
   throw new Error(`A reply must be a string or an object like {"text": "..."}, got ${JSON.stringify(value)}.`);
@@ -592,20 +696,17 @@ export function checkJsonReply(value: unknown): Reply {
 
 /** Read a rule that arrived as JSON: `{ "match": "text" | { "regex": "...", "flags": "i" }, "reply": ..., "times": 1 }`. */
 export function parseJsonRule(value: unknown): { match: Matcher; reply: Reply; times?: number } {
-  if (!value || typeof value !== "object" || Array.isArray(value)) {
+  if (!isPlainObject(value)) {
     throw new Error(`A rule must be an object like {"match": "weather", "reply": "Sunny"}.`);
   }
-  const known = ["match", "reply", "times"];
-  const unknown = Object.keys(value).filter((k) => !known.includes(k));
-  if (unknown.length > 0) {
-    throw new Error(`Unknown rule field${unknown.length > 1 ? "s" : ""}: ${unknown.join(", ")}. Known: ${known.join(", ")}.`);
-  }
+  checkUnknownKeys(value, ["match", "reply", "times"], "rule");
   const rule = value as { match?: unknown; reply?: unknown; times?: unknown };
   let match: Matcher;
   if (typeof rule.match === "string") match = rule.match;
-  else if (rule.match && typeof rule.match === "object" && typeof (rule.match as { regex?: unknown }).regex === "string") {
-    const m = rule.match as { regex: string; flags?: string };
-    match = new RegExp(m.regex, m.flags ?? "");
+  else if (isPlainObject(rule.match) && typeof rule.match.regex === "string") {
+    checkUnknownKeys(rule.match, ["regex", "flags"], "match");
+    checkOptionalString(rule.match, "flags", "Rule match");
+    match = new RegExp(rule.match.regex, (rule.match.flags as string | undefined) ?? "");
   } else throw new Error(`Rule "match" must be a string or {"regex": "...", "flags": "i"}.`);
   if (rule.times !== undefined && (typeof rule.times !== "number" || !Number.isFinite(rule.times) || rule.times < 1)) {
     throw new Error(`Rule "times" must be a positive number.`);

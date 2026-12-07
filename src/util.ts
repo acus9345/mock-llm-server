@@ -3,7 +3,7 @@ import type { ServerResponse } from "node:http";
 /** Split text into stream chunks: one word (with its trailing space) per chunk, or fixed-size pieces. */
 export function chunkText(text: string, size: number | undefined): string[] {
   if (text === "") return [];
-  if (size !== undefined && size > 0) {
+  if (size !== undefined && Number.isInteger(size) && size > 0) {
     const out: string[] = [];
     const chars = Array.from(text);
     for (let i = 0; i < chars.length; i += size) out.push(chars.slice(i, i + size).join(""));
@@ -63,12 +63,12 @@ export class SseWriter {
    * has still happens before the response completes.
    */
   async send(data: unknown, event?: string, kind?: "delta" | "final"): Promise<void> {
-    if (this.#stopped) return;
+    if (this.#stopped || this.#res.destroyed) return;
     const delta = kind === "delta";
     if (this.#failure && (kind === "final" || (delta && this.#deltas >= this.#failure.afterChunks))) return this.#fail(this.#failure);
     if (!this.#first) await sleep(this.#delay);
     this.#first = false;
-    if (this.#res.destroyed) return;
+    if (this.#stopped || this.#res.destroyed) return;
     if (delta) this.#deltas++;
     const payload = typeof data === "string" ? data : JSON.stringify(data);
     this.#res.write(`${event ? `event: ${event}\n` : ""}data: ${payload}\n\n`);

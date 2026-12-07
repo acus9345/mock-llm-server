@@ -8,7 +8,12 @@ type Parsed = Pick<RecordedRequest, "system" | "messages" | "lastUserMessage" | 
 /** `/v1beta/models/gemini-x:generateContent` → `{ model: "gemini-x", method: "generateContent" }` */
 export function parseRoute(path: string): { model: string; method: string } | undefined {
   const m = /^\/(?:v1|v1beta|v1alpha)\/models\/([^/:]+):([A-Za-z]+)$/.exec(path);
-  return m ? { model: decodeURIComponent(m[1]!), method: m[2]! } : undefined;
+  if (!m) return undefined;
+  try {
+    return { model: decodeURIComponent(m[1]!), method: m[2]! };
+  } catch {
+    return undefined;
+  }
 }
 
 export function parseGenerate(body: Record<string, unknown>): Parsed {
