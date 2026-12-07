@@ -2,10 +2,20 @@
 
 All notable changes to this project are documented here. This project follows [Semantic Versioning](https://semver.org/).
 
+## [0.2.2] - 2026-12-07
+
+### Fixed
+- Validate integer chunkSize, cancel SSE timers and /__mock/wait on abort, make /__mock/rules batch validation atomic, handle malformed Gemini model percent-encoding, and reject empty --script/--host.
+
 ## [0.2.1] - 2026-11-25
 
 ### Fixed
 - Fix Node 24 SSE mid-stream disconnects, Gemini SSE error framing, embedding validation, waitForRequests cleanup on close, and CLI option validation.
+
+## [0.2.2] - 2026-12-07
+
+### Fixed
+- Validate integer chunkSize, cancel SSE timers and /__mock/wait on abort, make /__mock/rules batch validation atomic, handle malformed Gemini model percent-encoding, and reject empty --script/--host.
 
 ## [0.2.0] - 2026-10-19
 
@@ -17,10 +27,20 @@ All notable changes to this project are documented here. This project follows [S
 - `usage.cachedInputTokens`, `usage.cacheWriteTokens` and `usage.reasoningTokens`, sent in each provider's usage fields.
 - `mock.waitForRequests(count, { timeoutMs })` and the `GET /__mock/wait` admin route, for agents that run in the background.
 
+## [0.2.2] - 2026-12-07
+
+### Fixed
+- Validate integer chunkSize, cancel SSE timers and /__mock/wait on abort, make /__mock/rules batch validation atomic, handle malformed Gemini model percent-encoding, and reject empty --script/--host.
+
 ## [0.2.1] - 2026-11-25
 
 ### Fixed
 - Fix Node 24 SSE mid-stream disconnects, Gemini SSE error framing, embedding validation, waitForRequests cleanup on close, and CLI option validation.
+
+## [0.2.2] - 2026-12-07
+
+### Fixed
+- Validate integer chunkSize, cancel SSE timers and /__mock/wait on abort, make /__mock/rules batch validation atomic, handle malformed Gemini model percent-encoding, and reject empty --script/--host.
 
 ## [0.1.0] - 2026-10-18
 
