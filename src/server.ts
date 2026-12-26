@@ -4,7 +4,7 @@ import * as anthropic from "./anthropic.js";
 import * as gemini from "./gemini.js";
 import * as openai from "./openai.js";
 import type { Matcher, RecordedRequest, Reply, ReplyObject, ResolvedReply } from "./types.js";
-import { estimateTokens, sendJson, sleep, type StreamFailure } from "./util.js";
+import { estimateTokens, MAX_TIMER_MS, sendJson, sleep, type StreamFailure } from "./util.js";
 
 type Provider = RecordedRequest["provider"];
 type ReplyErrorInfo = NonNullable<ResolvedReply["error"]>;
@@ -175,7 +175,7 @@ export async function startMockLLM(options: MockOptions = {}): Promise<MockLLM> 
       stream: body.stream === true,
       ...parsed,
     });
-    await sleep(options.latencyMs ?? 0);
+    await sleep(options.latencyMs ?? 0, res);
     if (res.destroyed || res.writableEnded) return;
 
     if (api === "embeddings") return embeddings(res, body);
@@ -218,7 +218,7 @@ export async function startMockLLM(options: MockOptions = {}): Promise<MockLLM> 
       stream: route.method === "streamGenerateContent",
       ...(generate ? gemini.parseGenerate(body) : { system: "", messages: [], lastUserMessage: "", tools: [] }),
     });
-    await sleep(options.latencyMs ?? 0);
+    await sleep(options.latencyMs ?? 0, res);
     if (res.destroyed || res.writableEnded) return;
     if (api === "count_tokens") return sendJson(res, 200, gemini.countTokens(body));
     if (api === "embeddings") return sendJson(res, 200, gemini.embed(route.method, body));
@@ -252,7 +252,7 @@ export async function startMockLLM(options: MockOptions = {}): Promise<MockLLM> 
       sendJson(res, 400, errorBody(provider, err), { "x-should-retry": "false" });
       return undefined;
     }
-    await sleep(reply.delayMs);
+    await sleep(reply.delayMs, res);
     if (res.destroyed || res.writableEnded) return undefined;
     if (reply.error) {
       const headers = {
@@ -311,7 +311,7 @@ export async function startMockLLM(options: MockOptions = {}): Promise<MockLLM> 
       const timer = setTimeout(() => {
         cleanup();
         fail(new Error(`mock-llm-server: waited ${timeoutMs} ms for ${count} request(s), got ${requests.length}.`));
-      }, timeoutMs);
+      }, Math.min(timeoutMs, MAX_TIMER_MS));
       const cleanup = () => {
         clearTimeout(timer);
         signal?.removeEventListener("abort", onAbort);

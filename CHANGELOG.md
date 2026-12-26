@@ -2,6 +2,12 @@
 
 All notable changes to this project are documented here. This project follows [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Fixed
+- A pending `delayMs`, `latencyMs` or `chunkDelayMs` ends when the client disconnects or the mock closes. A test of a client timeout kept the process running until the delay was over.
+- `waitForRequests` accepts `timeoutMs: Infinity`, which rejected after 1 ms, and `delayMs: Infinity` never answers instead of answering at once.
+
 ## [0.2.2] - 2026-12-07
 
 ### Fixed

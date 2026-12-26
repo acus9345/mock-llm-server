@@ -16,7 +16,22 @@ export function estimateTokens(text: string): number {
   return Math.max(1, Math.ceil(text.length / 4));
 }
 
-export const sleep = (ms: number) => (ms > 0 ? new Promise<void>((r) => setTimeout(r, ms)) : Promise.resolve());
+/** The longest delay a timer takes. Anything above, Infinity too, would fire at once. */
+export const MAX_TIMER_MS = 2 ** 31 - 1;
+
+/** Wait `ms`, or until the response is closed: a client that gave up shouldn't keep the process waiting. */
+export function sleep(ms: number, res: ServerResponse): Promise<void> {
+  if (!(ms > 0) || res.closed || res.destroyed) return Promise.resolve();
+  return new Promise((done) => {
+    const finish = () => {
+      clearTimeout(timer);
+      res.off("close", finish);
+      done();
+    };
+    const timer = setTimeout(finish, Math.min(ms, MAX_TIMER_MS));
+    res.once("close", finish);
+  });
+}
 
 export function sendJson(res: ServerResponse, status: number, body: unknown, headers: Record<string, string> = {}): void {
   const text = JSON.stringify(body);
@@ -66,7 +81,7 @@ export class SseWriter {
     if (this.#stopped || this.#res.destroyed) return;
     const delta = kind === "delta";
     if (this.#failure && (kind === "final" || (delta && this.#deltas >= this.#failure.afterChunks))) return this.#fail(this.#failure);
-    if (!this.#first) await sleep(this.#delay);
+    if (!this.#first) await sleep(this.#delay, this.#res);
     this.#first = false;
     if (this.#stopped || this.#res.destroyed) return;
     if (delta) this.#deltas++;

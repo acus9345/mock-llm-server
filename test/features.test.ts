@@ -1,3 +1,4 @@
+import { spawnSync } from "node:child_process";
 import Anthropic from "@anthropic-ai/sdk";
 import { ApiError, GoogleGenAI } from "@google/genai";
 import assert from "node:assert/strict";
@@ -404,6 +405,32 @@ describe("validation", () => {
     const started = Date.now();
     await temp.close();
     assert.ok(Date.now() - started < 500);
+  });
+
+  it("doesn't keep the process alive for a delayed reply nobody waits for", () => {
+    const run = (options: object, reply: object, stream: boolean) => `
+      import { startMockLLM } from ${JSON.stringify(new URL("../dist/index.js", import.meta.url).href)};
+      const mock = await startMockLLM(${JSON.stringify(options)});
+      mock.reply(${JSON.stringify(reply)});
+      const body = JSON.stringify({ model: "m", stream: ${stream}, messages: [{ role: "user", content: "hi" }] });
+      const signal = AbortSignal.timeout(200);
+      await fetch(mock.openaiBaseURL + "/chat/completions", { method: "POST", body, signal }).then((r) => r.text()).catch(() => {});
+      await mock.close();`;
+    for (const script of [
+      run({}, { text: "late", delayMs: 20_000 }, false),
+      run({ latencyMs: 20_000 }, { text: "late" }, false),
+      run({}, { text: "a b", chunkDelayMs: 20_000 }, true),
+    ]) {
+      const child = spawnSync(process.execPath, ["--input-type=module", "-e", script], { encoding: "utf8", timeout: 10_000 });
+      assert.equal(child.status, 0, child.stderr || "still running after 10 s");
+    }
+  });
+
+  it("waits for requests without a time limit", async () => {
+    const waiting = mock.waitForRequests(mock.requests.length + 1, { timeoutMs: Infinity });
+    mock.reply("ok");
+    await openai.chat.completions.create({ model: "m", messages: user("hi") });
+    assert.ok((await waiting).length > 0);
   });
 
   it("handles malformed Gemini percent-encoding and root 404 paths cleanly", async () => {
