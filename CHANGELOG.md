@@ -2,7 +2,7 @@
 
 All notable changes to this project are documented here. This project follows [Semantic Versioning](https://semver.org/).
 
-## [Unreleased]
+## [0.2.3] - 2026-12-27
 
 ### Fixed
 - A pending `delayMs`, `latencyMs` or `chunkDelayMs` ends when the client disconnects or the mock closes. A test of a client timeout kept the process running until the delay was over.
